@@ -10,15 +10,16 @@ import * as path from "path"
 import { warn } from "console"
 import { languageNameAndShortCodeByLongCode } from "../codes"
 import { convertImageFilename, cuttleImagePathForImage, emptyServerHTMLParts, makeServerHtmlConcatFile, makeServerHTMLFile, ParseResult, parseServerHTMLFile, parseTask, postprocessHtmlDecodingEntities, ServerHTMLParts, ServerHtmlTemplatePlaceholders, ServerHtmlTemplatePlaceholdersChecked, ServerHtmlTemplatePlaceholdersDirect } from "../convert_html"
-import { findTasksFilesOrEnsureIsTaskFile, loadBebrasConfig, logWriteResult, siblingWithExtension, urlExists, writeData, WriteResultSingle } from "../fsutil"
+import { findTasksFilesOrEnsureIsTaskFile, loadBebrasConfig, logWriteResult, readFileStrippingBom, siblingWithExtension, urlExists, writeData, WriteResultSingle } from "../fsutil"
 import { patterns } from "../main"
 import { answerTypesFor } from "../patterns"
 import { BebrasConfig, BottomProgressBar, expandPlaceholders, fatalError, isRecord, isString, md5, md5Matches, TaskMetadata } from "../util"
+import { TERM_BOLD, TERM_INVERT, TERM_RESET } from "./clitools"
 import _ = require("lodash")
 import cheerio = require('cheerio')
 import Token = require("markdown-it/lib/token")
 
-type Subcommand = "new" | "upload" | "download" | "insert" | "checkimages" | "join"
+type Subcommand = "new" | "upload" | "download" | "insert" | "join" | "checkimages" | "checkgraders"
 
 const FixedOutputWidthPx = 700
 
@@ -231,14 +232,16 @@ export function makeCommand_server() {
 
     addCommand("insert", "Inserts sections into existing server HTML files", true, cmd, overwrite)
 
+    addCommand("join", "Concatenates server HTML files into one", false, cmd, cmd => cmd
+        .option('-o, --out <file>', 'the output file to write the concatenated HTML to', 'joined.html')
+    )
+
     addCommand("checkimages", "Reports missing images on the Cuttle server", false, cmd, cmd => cmd
         .option('--show-present', 'shows also images that are present on the server', false)
         .option('--unique', "don't mention images several times even if linked to multiple tasks", false)
     )
 
-    addCommand("join", "Concatenates server HTML files into one", false, cmd, cmd => cmd
-        .option('-o, --out <file>', 'the output file to write the concatenated HTML to', 'joined.html')
-    )
+    addCommand("checkgraders", "Check that the grades are consistent across langues", false, cmd)
 
     return cmd
 }
@@ -297,14 +300,14 @@ class ServerTaskContext {
         this.baseUrl = `https://${config.server.host}/`
     }
 
-    public loadServerIDs() {
-        const load = (serverIDs: ServerIDs) => {
+    public async loadServerIDs() {
+        const load = async (serverIDs: ServerIDs) => {
             const serverIDsFile = path.join(this.tasksFolder, serverIDs.dataFilename)
             if (!fs.existsSync(serverIDsFile)) {
                 fatalError(`Server IDs file not found to load ${serverIDs.name}: '${serverIDsFile}'`)
             }
 
-            const rawContent = fs.readFileSync(serverIDsFile, 'utf-8')
+            const rawContent = await readFileStrippingBom(serverIDsFile)
             serverIDs.needsNewlineBeforeNextContent = !rawContent.endsWith("\n")
             const lines = rawContent.split(/\r?\n/)
             for (let i = 0; i < lines.length; i++) {
@@ -341,9 +344,9 @@ class ServerTaskContext {
 
         }
 
-        load(this.tasks)
-        load(this.graders)
-        load(this.folders)
+        await load(this.tasks)
+        await load(this.graders)
+        await load(this.folders)
     }
 
     public async saveNewServerTaskId(taskIdWithLang: string, serverTaskId: number): Promise<void> {
@@ -398,7 +401,7 @@ export async function buildTaskSpecsFromFiles(taskFiles: string[], config: Bebra
     const apiKey = getCuttleApiKey(config)
 
     const context = new ServerTaskContext(config, tasksFolder, apiKey, debug)
-    context.loadServerIDs()
+    await context.loadServerIDs()
 
     if (debug) {
         console.log(`apiKey = ${apiKey}`)
@@ -462,11 +465,14 @@ async function serverAction(subcommand: Subcommand, hasFields: boolean, ...varar
         case "insert":
             await runInsertTaskOn(tasks, fields!, Boolean(options.overwrite), Boolean(options.overwriteAll), context)
             return
+        case "join":
+            await runJoinOn(tasks, String(options.out), context)
+            return
         case "checkimages":
             await runCheckImagesOn(tasks, Boolean(options.showPresent), Boolean(options.unique), context)
             return
-        case "join":
-            await runJoinOn(tasks, String(options.out), context)
+        case "checkgraders":
+            await runCheckGradersOn(tasks, context)
             return
     }
 }
@@ -577,7 +583,7 @@ export async function runUploadTaskOn(tasks: TaskSpec[], fieldSpec: string[], sk
             if (!fs.existsSync(targetFile)) {
                 fatalError(`Target server HTML file does not exist for upload: ${targetFile} `)
             }
-            const content = parseServerHTMLFile(fs.readFileSync(targetFile, 'utf-8'))
+            const content = parseServerHTMLFile(await readFileStrippingBom(targetFile))
             // console.log(`Parsed content for upload: ${JSON.stringify(content, null, 2)}`)
 
 
@@ -913,7 +919,7 @@ async function writeOrMerge(targetFile: string, taskMetadata: TaskMetadata, newC
     }
 
     // we merge with existing file
-    const existingContent = parseServerHTMLFile(fs.readFileSync(targetFile, 'utf-8'))
+    const existingContent = await parseServerHTMLFile(await readFileStrippingBom(targetFile))
 
     // diagnotics from going through fields
     let hasNewContent = false
@@ -1177,7 +1183,7 @@ async function runCheckImagesOn(tasks: TaskSpec[], showPresent: boolean, unique:
                 fatalError(`Target server HTML file does not exist for graphics check: ${targetFile} `)
             }
 
-            const content = fs.readFileSync(targetFile, 'utf-8')
+            const content = await readFileStrippingBom(targetFile)
 
             const missing: [serverUrl: string, localPath: string | undefined, sectionId: string | undefined][] = []
             const present: typeof missing = []
@@ -1227,6 +1233,248 @@ async function runCheckImagesOn(tasks: TaskSpec[], showPresent: boolean, unique:
     console.log(`Total missing: ${numMissing}; total present: ${numPresent} (checked ${numMissing + numPresent} images in ${tasks.length} tasks; ${dupesExpl})`)
 }
 
+async function runCheckGradersOn(tasks: TaskSpec[], context: ServerTaskContext): Promise<void> {
+    const tasksByIdAndLang: Record<string, Record<string, TaskSpec>> = {}
+    for (const task of tasks) {
+        const parsedIdMatch = patterns.idWithLang.exec(task.idWithLang)
+        if (parsedIdMatch === null) {
+            warn(`Task ID ${task.idWithLang} does not match expected pattern for year extraction '${patterns.idPlain.source}', skipping grader check`)
+            continue
+        }
+        const taskId = parsedIdMatch.groups.id_plain
+        const langCode = parsedIdMatch.groups.lang_code
+
+        if (!(taskId in tasksByIdAndLang)) {
+            tasksByIdAndLang[taskId] = {}
+        }
+        tasksByIdAndLang[taskId][langCode] = task
+    }
+
+    const plainIds = Object.keys(tasksByIdAndLang)
+    console.log(`Checking graders for ${plainIds.length} unique task IDs...`)
+
+    let numDiff = 0
+    await BottomProgressBar.showWhile(plainIds.length, async pbar => {
+        for (const taskId of plainIds) {
+            pbar.update(taskId)
+
+            const langs = Object.keys(tasksByIdAndLang[taskId])
+            if (langs.length <= 1) {
+                warn(`Task ID ${taskId} has only one language version, skipping grader check`)
+                continue
+            }
+
+            const parsedGraders: Array<{ task: TaskSpec, lang: string, graderSpec: string }> = []
+            for (const lang of langs) {
+                const tasksForLang = tasksByIdAndLang[taskId][lang]
+                const serverFile = serverFileForTaskFile(tasksForLang.file)
+                if (!fs.existsSync(serverFile)) {
+                    warn(`Server HTML file does not exist for task ${tasksForLang.idWithLang}, skipping grader check`)
+                    continue
+                }
+                const serverFileContents = await readFileStrippingBom(serverFile)
+                const graderSpec = parseServerHTMLFile(serverFileContents).graderSpec
+                if (!isString(graderSpec)) {
+                    warn(`Grader spec is missing or invalid for task ${tasksForLang.idWithLang}, skipping grader check`)
+                    continue
+                }
+                parsedGraders.push({ task: tasksForLang, lang, graderSpec })
+            }
+
+            if (parsedGraders.length <= 1) {
+                warn(`Task ID ${taskId} has only one valid grader spec, skipping grader check`)
+                continue
+            }
+
+            // compare graders
+            const firstGraderSpec = parsedGraders[0].graderSpec
+            const differences: Array<{ lang1: string, lang2: string, reason: string }> = []
+            parsedGraders.slice(1).forEach(({ graderSpec }, i) => {
+                const result = areGradersEqual(graderSpec, firstGraderSpec)
+                if (result !== true) {
+                    differences.push({
+                        lang1: parsedGraders[0].lang,
+                        lang2: parsedGraders[i + 1].lang,
+                        reason: result,
+                    })
+                }
+            })
+
+            if (differences.length === 0) {
+                continue
+            }
+
+            console.log(`Task ID ${TERM_BOLD}${taskId}${TERM_RESET} has different grader specs:`)
+            for (const diff of differences) {
+                console.log(`  - ${taskId}-${diff.lang1} vs ${taskId}-${diff.lang2}: ${diff.reason}`)
+            }
+            for (const { task, graderSpec } of parsedGraders) {
+                console.log(`${TERM_BOLD}${TERM_INVERT} ${task.idWithLang} ${TERM_RESET}\n${graderSpec}`)
+            }
+            numDiff++
+        }
+    })
+
+    if (numDiff === 0) {
+        console.log(`All graders are consistent across languages for ${plainIds.length} unique task IDs.`)
+    } else {
+        console.log(`Found ${numDiff} unique task IDs with inconsistent graders across languages.`)
+    }
+}
+
+
+function areGradersEqual(graderSpec1: string, graderSpec2: string): true | string {
+    if (graderSpec1 === graderSpec2) {
+        return true
+    }
+
+    const parseGraderSpec = (spec: string): Record<string, string[]> => {
+        const sections: Record<string, string[]> = {}
+        let currentSection: string | null = null
+        for (const line of spec.split(/\r?\n/)) {
+            if (line.trim().length === 0) {
+                continue
+            }
+            const sectionMatch = patterns.graderSectionLinePattern.exec(line)
+            if (sectionMatch) {
+                currentSection = sectionMatch.groups.section_name
+                sections[currentSection] = []
+            } else if (currentSection !== null) {
+                sections[currentSection].push(line)
+            }
+        }
+        return sections
+    }
+
+    const parseKeyValueLines = (lines: string[]): Record<string, string> => {
+        const result: Record<string, string> = {}
+        for (const line of lines) {
+            const parts = line.split("=", 2)
+            if (parts.length !== 2) {
+                warn(`Invalid key=value line in grader spec: ${line}`)
+                continue
+            }
+            const key = parts[0].trim()
+            const value = parts[1].trim()
+            result[key] = value
+        }
+        return result
+    }
+
+    const areObjectsSame = (obj1: Record<string, string>, obj2: Record<string, string>, ignoreFields: string[]): true | string => {
+        const keys1 = Object.keys(obj1)
+        const keys2 = Object.keys(obj2)
+        if (keys1.length !== keys2.length) {
+            const missing = [...keys2.filter(k => !keys1.includes(k)), ...keys1.filter(k => !keys2.includes(k))]
+            if (missing.length === 0) {
+                return "different number of keys"
+            }
+            if (missing.length === 1) {
+                return `missing key '${missing[0]}'`
+            }
+            return `missing keys ${missing.map(k => `'${k}'`).join(", ")}`
+        }
+        for (const key of keys1) {
+            if (ignoreFields.includes(key)) {
+                continue
+            }
+            if (obj1[key] !== obj2[key]) {
+                return `different values for key '${key}': '${obj1[key]}' vs '${obj2[key]}'`
+            }
+        }
+        return true
+    }
+
+    const sections1 = parseGraderSpec(graderSpec1)
+    const sections2 = parseGraderSpec(graderSpec2)
+
+    // compare sections
+    const sectionNames1 = Object.keys(sections1).sort()
+    const sectionNames2 = Object.keys(sections2).sort()
+    if (sectionNames1.length !== sectionNames2.length) {
+        return "different number of sections"
+    }
+
+    const findIndicesOfCorrectAnswers = (lines: string[], correctAnswers: string[]): Set<number> => {
+        const indices = new Set<number>()
+        for (let i = 0; i < lines.length; i++) {
+            if (correctAnswers.includes(lines[i])) {
+                indices.add(i)
+            }
+        }
+        return indices
+    }
+
+    const areSetsEqual = <T>(a: Set<T>, b: Set<T>): true | string => {
+        if (a.size !== b.size) {
+            return "different set sizes"
+        }
+        for (const item of a) {
+            if (!b.has(item)) {
+                return `item '${item}' is in first set but not in second`
+            }
+        }
+        return true
+    }
+
+    const asKeyValuesIgnoringFields = (ignoreFields: string[]) => (lines1: string[], lines2: string[]) => {
+        const kv1 = parseKeyValueLines(lines1)
+        const kv2 = parseKeyValueLines(lines2)
+        return areObjectsSame(kv1, kv2, ignoreFields)
+    }
+
+    const asSets = (lines1: string[], lines2: string[]) => {
+        const set1 = new Set(lines1)
+        const set2 = new Set(lines2)
+        return areSetsEqual(set1, set2)
+    }
+
+    const asLines = (lines1: string[], lines2: string[]) => {
+        if (lines1.length !== lines2.length) {
+            return "different number of lines"
+        }
+        for (let i = 0; i < lines1.length; i++) {
+            if (lines1[i] !== lines2[i]) {
+                return `different line ${i}: '${lines1[i]}' vs '${lines2[i]}'`
+            }
+        }
+        return true
+    }
+
+    const areEqualBySectionName = {
+        "grader": asKeyValuesIgnoringFields(["unit"]),
+        "svg": asKeyValuesIgnoringFields(["url"]),
+        "correct_answers": asSets,
+        "answers": (lines1, lines2) => {
+            const correctAnswers1 = sections1["correct_answers"] ?? []
+            const correctAnswers2 = sections2["correct_answers"] ?? []
+            const correctAnswersIndices1 = findIndicesOfCorrectAnswers(lines1, correctAnswers1)
+            const correctAnswersIndices2 = findIndicesOfCorrectAnswers(lines2, correctAnswers2)
+            return areSetsEqual(correctAnswersIndices1, correctAnswersIndices2)
+        },
+    } as const satisfies Record<string, (lines1: string[], lines2: string[]) => true | string>
+
+    for (let i = 0; i < sectionNames1.length; i++) {
+        const sectionName = sectionNames1[i]
+        if (sectionName !== sectionNames2[i]) {
+            return "different section names"
+        }
+        if (sectionName === "correct_answers" && sectionNames1.includes("answers")) {
+            // we will compare correct_answers indirectly via answers section
+            continue
+        }
+        const areEqual = sectionName in areEqualBySectionName
+            ? areEqualBySectionName[sectionName as keyof typeof areEqualBySectionName] : asLines
+        const result = areEqual(sections1[sectionName], sections2[sectionName])
+        if (isString(result)) {
+            return `in section '${sectionName}', ${result}`
+        }
+    }
+
+    return true
+}
+
+
 async function runJoinOn(tasks: TaskSpec[], output: string, context: ServerTaskContext): Promise<void> {
     const bodies: string[] = []
     for (const task of tasks) {
@@ -1236,7 +1484,7 @@ async function runJoinOn(tasks: TaskSpec[], output: string, context: ServerTaskC
             continue
         }
 
-        const content = fs.readFileSync(serverHtmlFile, 'utf-8')
+        const content = await readFileStrippingBom(serverHtmlFile)
         const $ = cheerio.load(content)
         const body = $('body')
         // remove all id attributes

@@ -357,6 +357,7 @@ export const idWithOtherYear = capturing<{
 )
 
 export const idWithLang = capturing<{
+    id_plain: always,
     year: always,
     country_code: always,
     num: always,
@@ -511,4 +512,12 @@ export const imageDefinitionPattern = capturing<{
     placement: maybe
 }>(
     /^(?<label>\[(?<id>[^\]]+)\]:)\s+(?<path>\S+)(?:\s+(?<alt_quoted>["'](?<alt>(?<name>.*?)(?:\s+\((?<placement>.*)\)\s*)?)["']))?\s*$/
+)
+
+
+
+export const graderSectionLinePattern = capturing<{
+    section_name: always,
+}>(
+    /^\s*\[(?<section_name>.+)\]\s*$/
 )
