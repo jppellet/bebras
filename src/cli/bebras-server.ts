@@ -10,7 +10,7 @@ import * as path from "path"
 import { warn } from "console"
 import { languageNameAndShortCodeByLongCode } from "../codes"
 import { convertImageFilename, cuttleImagePathForImage, emptyServerHTMLParts, makeServerHtmlConcatFile, makeServerHTMLFile, ParseResult, parseServerHTMLFile, parseTask, postprocessHtmlDecodingEntities, ServerHTMLParts, ServerHtmlTemplatePlaceholders, ServerHtmlTemplatePlaceholdersChecked, ServerHtmlTemplatePlaceholdersDirect } from "../convert_html"
-import { findTasksFilesOrEnsureIsTaskFile, loadBebrasConfig, logWriteResult, readFileStrippingBom, siblingWithExtension, urlExists, writeData, WriteResultSingle } from "../fsutil"
+import { findTasksFilesOrEnsureIsTaskFile, loadBebrasConfig, readFileStrippingBom, siblingWithExtension, urlExists, writeData, WriteResultSingle } from "../fsutil"
 import { patterns } from "../main"
 import { answerTypesFor } from "../patterns"
 import { BebrasConfig, BottomProgressBar, expandPlaceholders, fatalError, isRecord, isString, md5, md5Matches, TaskMetadata } from "../util"
@@ -73,25 +73,25 @@ const MetadataFieldDefs = {
         defaultValue: "0000-AA-00",
         cuttleJsonFieldName: "que_identifier",
     },
-    "lang": {
-        yamlKey: "lang",
-        readonly: true,
-        defaultValue: "n/a",
-        cuttleJsonFieldName: "que_version",
-    },
-    "year": {
-        yamlKey: "year",
-        defaultValue: 1900,
-        cuttleJsonFieldName: "que_year",
-        fromCuttle: Number,
-        fromLocalTask: parsed => {
-            try {
-                return parseInt(parsed.metadata.id.substring(0, 4))
-            } catch {
-                return undefined
-            }
-        },
-    },
+    // "lang": {
+    //     yamlKey: "lang",
+    //     readonly: true,
+    //     defaultValue: "n/a",
+    //     cuttleJsonFieldName: "que_version",
+    // },
+    // "year": {
+    //     yamlKey: "year",
+    //     defaultValue: 1900,
+    //     cuttleJsonFieldName: "que_year",
+    //     fromCuttle: Number,
+    //     fromLocalTask: parsed => {
+    //         try {
+    //             return parseInt(parsed.metadata.id.substring(0, 4))
+    //         } catch {
+    //             return undefined
+    //         }
+    //     },
+    // },
     "_id": {
         yamlKey: "serverId",
         readonly: true,
@@ -532,7 +532,7 @@ async function runCreateTaskOn(tasks: TaskSpec[], force: boolean, upload: boolea
                 "que_identifier": task.idWithLang,
                 "que_name": metadata.title,
                 "que_version": langCode,
-                "que_year": year,
+                // "que_year": year,
                 "que_grd_id": defaultGraderId,
                 "que_quf_id": defaultFolderId,
             }
@@ -904,7 +904,7 @@ async function writeOrMerge(targetFile: string, taskMetadata: TaskMetadata, newC
             warn("Parsed fields from saved HTML:", parsedContent)
         }
 
-        return logWriteResult(await writeData(serverHtml, targetFile, "Server HTML"))
+        return await writeData(serverHtml, targetFile, "Server HTML")
     }
 
     const fileExists = fs.existsSync(targetFile)
@@ -1604,18 +1604,20 @@ function parseServerJson(json: unknown, taskId: string, serverTaskIdExpected: nu
     } else {
         yamlData.folder = folderName
     }
-    if (languageNameAndShortCodeByLongCode[String(yamlData.lang)] === undefined) {
-        warn(`Warning: unknown language code: ${yamlData.lang}`)
-    }
+    // if (languageNameAndShortCodeByLongCode[String(yamlData.lang)] === undefined) {
+    //     warn(`Warning: unknown language code: ${yamlData.lang}`)
+    // }
     const match = taskIdFromYaml.match(/^.*-(?<lang>[a-z]{3})$/)
+    let langSuffix = ""
     if (match) {
         const langInId = match.groups!.lang
         if (languageNameAndShortCodeByLongCode[langInId] === undefined) {
             warn(`Warning: unknown language code in id: ${langInId}`)
         }
-        if (langInId !== String(yamlData.lang)) {
-            warn(`Warning: language code mismatch between id and lang field: ${langInId} vs ${yamlData.lang}`)
-        }
+        // if (langInId !== String(yamlData.lang)) {
+        //     warn(`Warning: language code mismatch between id and lang field: ${langInId} vs ${yamlData.lang}`)
+        // }
+        langSuffix = `-${langInId}`
         yamlData.id = taskIdFromYaml.substring(0, taskIdFromYaml.length - 4)
     } else {
         warn(`Warning: cannot extract language code from id: ${yamlData.id}`)
@@ -1633,7 +1635,7 @@ function parseServerJson(json: unknown, taskId: string, serverTaskIdExpected: nu
     const source = "server"
 
     const content: ServerHTMLParts = {
-        htmlTitle: `${yamlData.id} — ${yamlData.title}-${yamlData.lang}`,
+        htmlTitle: `${yamlData.id}${langSuffix} — ${yamlData.title}`,
         taskTitle: yamlData.title as string,
         taskId: yamlData.id as string,
         yamlMetadata: toYamlString(yamlData),
